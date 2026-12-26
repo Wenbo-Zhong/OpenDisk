@@ -8,7 +8,7 @@
 
 **1.1.0 已支持有界文件特征扫描和检查点续扫。** 目录项缺失时，可在普通镜像指定范围内查找连续的 JPEG、PNG，分别核对结构、像素解码与重叠情况。新入口保留 1.0.0 的三条向导路径和专业模式。
 
-0.9.4 至 1.0 原定的 7 个里程碑均已通过各自范围内的验收。另保留 0.9.9.1 内置 smartctl 和设备数据库。此进度仅统计本计划，竞品全功能、实盘恢复率及大规模性能仍未评测。项目后续采用 GPL，具体版本待定。
+0.9.4 至 1.0 原定的 7 个里程碑均已通过各自范围内的验收。另保留 0.9.9.1 内置 smartctl 和设备数据库。此进度仅统计本计划，竞品全功能、实盘恢复率及大规模性能仍未评测。OpenDisk 自有代码采用 [GNU GPL 第 3 版](../LICENSE)（`GPL-3.0-only`），第三方组件保留上游许可。
 
 | 调研对象 | 详细报告 | 最值得采用的操作 |
 | --- | --- | --- |
@@ -138,7 +138,7 @@
 - **组件与来源**　从 [smartmontools 7.5 官方 Windows 安装包](https://sourceforge.net/projects/smartmontools/files/smartmontools/7.5/smartmontools-7.5.win32-setup.exe/download) 提取 x64 版 smartctl r5714 和 drivedb.h。核对下载包 SHA-256 以及官方 checksums64.txt 中的程序摘要。原样嵌入程序，按需调用独立进程，不依赖 PATH，不自动提权。缺失、替换、额外 drivedb-add.h 或校验失败时停止调用。
 - **GUI 和 CLI**　沿用「磁盘健康」与 `smart <盘号>` 的主动只读查询入口，保留健康状态、原始 JSON 和退出码。新增「帮助 → 检查内置 smartctl」及 `smart --version`，只执行版本查询。无参数不会发起设备扫描。
 - **MCP**　新增 `smartctl_info`，只核验内置组件、返回版本与许可。执行外部程序及读取实体设备仍不向 AI 开放。
-- **许可方向**　OpenDisk 以后采用 GPL，具体版本尚未确定。smartmontools 原版 README 和源码标注 GPL-2.0-or-later。便携包附带 `licenses/smartmontools/` 及完整 [上游源码](https://sourceforge.net/projects/smartmontools/files/smartmontools/7.5/smartmontools-7.5.tar.gz/download)。当前环境的 dissect.ntfs、dissect.fat 使用 AGPL-3.0-or-later，pytsk3、dissect.util、dissect.cstruct 使用 Apache-2.0。正式发布前优先按 GPLv3 核对组合、源码和通知要求，参阅 [GPLv3 第 13 条](https://www.gnu.org/licenses/gpl-3.0.html#section13) 和 [Apache 兼容说明](https://www.apache.org/licenses/GPL-compatibility)。本次未变更第三方许可或对整个项目作授权声明。
+- **当时的许可状态**　0.9.9.1 仅确定了采用 GPL 的方向。smartmontools 原版 README 和源码标注 GPL-2.0-or-later。便携包附带 `licenses/smartmontools/` 及完整 [上游源码](https://sourceforge.net/projects/smartmontools/files/smartmontools/7.5/smartmontools-7.5.tar.gz/download)。当前环境的 dissect.ntfs、dissect.fat 使用 AGPL-3.0-or-later，pytsk3、dissect.util、dissect.cstruct 使用 Apache-2.0。当时计划按 GPLv3 核对组合、源码和通知要求，参阅 [GPLv3 第 13 条](https://www.gnu.org/licenses/gpl-3.0.html#section13) 和 [Apache 兼容说明](https://www.apache.org/licenses/GPL-compatibility)。项目现行许可见[仓库根目录](../LICENSE)。
 
 | 验收项 | 实际结果 |
 | --- | --- |

@@ -2,6 +2,8 @@
 
 Windows 优先的磁盘与原始镜像浏览器。Python 3.13，wxPython 界面，工作线程通过 wx.CallAfter 返回结果。当前不提供物理盘写入、分区修改、挂载、提权或修复功能。
 
+OpenDisk 自有代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。[第三方组件及许可说明](#来源和许可)
+
 ## 文件系统开源后端
 
 - [pyfatfs 1.1.0](https://github.com/nathanhi/pyfatfs) 提供 FAT 引导字段、目录项结构、8.3 名称和长文件名解码与校验和。OpenDisk 保留原始目录遍历、删除记录、偏移、范围和循环检查。
@@ -136,10 +138,16 @@ python -m opendisk wizard lost .\disk.img --start 8192 --end 139264 --candidate-
 
 ## 从源码运行与构建
 
-在 PowerShell 中切换到项目目录。有 uv 和依赖下载条件时运行
+首次使用时，在 PowerShell 中克隆仓库并进入项目目录。已有工作副本可直接切换到该目录。
 
 ```powershell
-Set-Location D:\workspace\openDisk
+git clone https://github.com/Wenbo-Zhong/OpenDisk.git
+Set-Location OpenDisk
+```
+
+已安装 uv 时运行
+
+```powershell
 uv run python -m opendisk
 uv run pytest -q
 ```
@@ -450,11 +458,17 @@ Windows x64 版将官方 smartmontools 7.5 r5714 的 `smartctl.exe` 和 `drivedb
 - 「磁盘健康」保留原有操作。仅在用户选定物理盘并主动查询时使用固定的 `-a -j` 参数，结果保留原始 JSON 和退出码。非零退出码可包含健康告警。当前版本未在实体盘上验证。没有启用 SMART、自检任务、设置修改或写入入口。
 - MCP 的 `smartctl_info` 仅在进程内校验组件并返回元数据。结果中的 `executed=false` 表示未启动 smartctl。MCP 不接受设备号或可执行参数，避免将物理设备访问授予 AI 客户端。
 
-### 来源和许可
+## 来源和许可
+
+Copyright © 2026 Wenbo-Zhong 和 OpenDisk 贡献者。
+
+除另有标注的第三方材料外，你可以按自由软件基金会发布的 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`）使用、修改和再分发 OpenDisk。程序按现状提供，在适用法律允许的范围内不提供任何担保，包括适销性和特定用途适用性担保。
+
+源码及构建脚本见 [OpenDisk 仓库](https://github.com/Wenbo-Zhong/OpenDisk)。第三方组件保留上游版权和许可。
 
 [smartmontools](https://www.smartmontools.org/) 使用 GPL-2.0-or-later。便携 ZIP 的 `licenses/smartmontools/` 包含许可、作者、来源、哈希和构建说明，`sources/smartmontools-7.5.tar.gz` 包含该版完整上游源码。构建使用 `opendisk/vendor/smartmontools/` 内已校验文件，无需联网或运行安装程序。更新步骤见该目录 NOTICE.md。
 
-OpenDisk 计划采用 GPL。当前记录许可方向，具体版本和项目授权声明待正式发布前确定。现有依赖含 AGPL-3.0-or-later 的 dissect.ntfs、dissect.fat，以及 Apache-2.0 的 pytsk3、dissect.util、dissect.cstruct。优先评估 GPLv3，同时复核各组件的许可、源码交付和组合要求。内置组件保留各自许可。此包用于本地验证。
+dissect.ntfs、dissect.fat 使用 AGPL-3.0-or-later。与 AGPLv3 组件组合时，请留意 [GPLv3 第 13 条](https://www.gnu.org/licenses/gpl-3.0.html#section13)和 [AGPLv3 第 13 条](https://www.gnu.org/licenses/agpl-3.0.html#section13)对网络交互的要求。pytsk3、dissect.util、dissect.cstruct 使用 Apache-2.0，pytsk3 还附带底层组件的独立许可。向他人分发打包程序前，请核对实际包含的组件、许可声明和对应源码的交付方式。
 
 ## 工具命令
 

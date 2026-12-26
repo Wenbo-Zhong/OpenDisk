@@ -770,7 +770,13 @@ class Frame(wx.Frame):
                     (
                         "关于 OpenDisk",
                         lambda: wx.MessageBox(
-                            "OpenDisk 1.1.2\n内置 smartctl 7.5（GPL-2.0-or-later）。\n源只读，文件与扇区浏览支持原始镜像。",
+                            "OpenDisk 1.1.2\n"
+                            "© 2026 Wenbo-Zhong 和 OpenDisk 贡献者\n"
+                            "可按 GNU GPL 第 3 版（GPL-3.0-only）修改和再分发，无担保。\n"
+                            "许可全文见 LICENSE，第三方组件保留各自许可。\n"
+                            "https://github.com/Wenbo-Zhong/OpenDisk\n\n"
+                            "内置 smartctl 7.5（GPL-2.0-or-later）。\n"
+                            "源只读，文件与扇区浏览支持原始镜像。",
                             "关于 OpenDisk",
                             parent=self,
                         ),

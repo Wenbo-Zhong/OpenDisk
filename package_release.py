@@ -19,6 +19,7 @@ def main():
     files = [
         "dist/OpenDisk.exe",
         "dist/OpenDisk-MCP.exe",
+        "LICENSE",
         "README.md",
         "docs/interface.png",
     ]
@@ -33,6 +34,8 @@ def main():
             z.write(smartmontools.ROOT / name, target)
             files.append(target)
         for project in (
+            "mcp",
+            "wxPython",
             "Pillow",
             "pyfatfs",
             "pytsk3",
