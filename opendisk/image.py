@@ -95,8 +95,8 @@ def identity(f):
 
 
 @contextmanager
-def open_image(disk):
-    with regular(disk.path).open("rb") as f:
+def open_image(disk, *, buffering=-1):
+    with regular(disk.path).open("rb", buffering=buffering) as f:
         before = identity(f)
         if before[2] != disk.size or (disk.identity and before != disk.identity):
             raise ValueError("镜像已变化，请重新打开")
@@ -128,6 +128,16 @@ def regular(path):
     ):
         raise ValueError("仅接受普通镜像文件")
     return path
+
+
+def raw_source(path, sector=512):
+    """Capture identity without probing partition tables outside a requested range."""
+    raw = regular(path)
+    with raw.open("rb") as f:
+        original = identity(f)
+    disk = Disk(raw.name, original[2], "RAW", sector, path=raw, identity=original)
+    disk.selected_path = Path(path).absolute()
+    return disk
 
 
 def read_at(stream, offset, length):
@@ -308,10 +318,19 @@ def gpt(f, sector, blocks, health=None, *, layout=None):
 
 
 def gpt_copy(f, sector, blocks, index, status=None):
-    status = {} if status is None else status
     if blocks < 4:
         raise ValueError("镜像太短")
-    h = bytearray(read_at(f, index * sector, sector))
+    return parse_gpt_copy(
+        read_at(f, index * sector, sector), blocks, index,
+        lambda pos, total: read_at(f, pos * sector, total), status,
+    )
+
+
+def parse_gpt_copy(header, blocks, index, read_entries, status=None):
+    """Validate one copy, allowing repair to supply an immutable, bounded snapshot."""
+    status = {} if status is None else status
+    sector = len(header)
+    h = bytearray(header)
     status["signature"] = h[:8] == b"EFI PART"
     if not status["signature"]:
         raise ValueError("缺少签名")
@@ -335,7 +354,7 @@ def gpt_copy(f, sector, blocks, index, status=None):
         and total <= min(16 << 20, ((first if index == 1 else index) - pos) * sector)
     ):
         raise ValueError("表范围异常或超出解析限制")
-    table = read_at(f, pos * sector, total)
+    table = read_entries(pos, total)
     status["array_crc"] = zlib.crc32(table) == checksum
     if not status["array_crc"]:
         raise ValueError("GPT 分区项 CRC 异常")

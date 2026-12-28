@@ -6,6 +6,9 @@ __pycache__/
 *.img
 *.raw
 *.dd
+*.gpt-*.bak
+*.odgpt
+.od-*.tmp
 *.odix
 *.odix-*
 *.vhd

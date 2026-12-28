@@ -142,7 +142,7 @@ def regions(d):
     if not d or not d.size:
         return []
     whole = [Region(-1, 0, d.size)]
-    if not d.parts:
+    if not d.parts and not d.gpt_usable:
         return whole
     # Partition, EBR and GPT metadata all use half-open byte ranges.
     lo, hi = d.gpt_usable or (0, d.size)

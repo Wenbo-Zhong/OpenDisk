@@ -345,7 +345,19 @@ class Map(wx.Panel):
                 lambda: f.tabs.ChangeSelection(0),
             )
         ]
+        def local_action(name, label):
+            if f.can_disk_action(name, r):
+                actions.append((label, lambda disk=f.disk: f.disk_action(name, r) if f.disk is disk else None))
+
+        local_action("recovery", "写入中断诊断与恢复…")
         if f.disk.path and r.label != "布局范围异常":
+            local_action("init", "初始化镜像为 GPT…")
+            if f.can_edit_gpt() and r.index != -1:
+                label = "新建分区…" if r.index is None else "删除分区（加入待执行）…"
+                actions.append((label, lambda disk=f.disk: f.edit_gpt(r) if f.disk is disk else None))
+                local_action("format", "FAT32 快速格式化…")
+                local_action("batch", "统一备份核验与批量撤销…")
+                local_action("undo", "撤销已保存的 GPT 编辑…")
             if r.index is not None:
                 actions.append(("浏览文件", f.browse_files))
             actions.extend(

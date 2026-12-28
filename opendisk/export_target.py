@@ -13,11 +13,13 @@ from . import windows
 
 def _api():
     if os.name != "nt":
-        raise ValueError("受控导出仅支持 Windows 本地目录")
+        raise ValueError("受控写入仅支持 Windows 本地目录")
     k = windows.kernel()
     k.SetFileInformationByHandle.argtypes = [w.HANDLE, w.DWORD, w.LPVOID, w.DWORD]
     k.FlushFileBuffers.argtypes = [w.HANDLE]
     k.WriteFile.argtypes = [w.HANDLE, w.LPCVOID, w.DWORD, c.POINTER(w.DWORD), w.LPVOID]
+    k.ReadFile.argtypes = [w.HANDLE, w.LPVOID, w.DWORD, c.POINTER(w.DWORD), w.LPVOID]
+    k.SetFilePointerEx.argtypes = [w.HANDLE, c.c_longlong, w.LPVOID, w.DWORD]
     k.GetFileAttributesW.argtypes = [w.LPCWSTR]
     k.GetFileAttributesW.restype = w.DWORD
     return k
@@ -154,17 +156,33 @@ class Staged:
         if not self.k.FlushFileBuffers(self.handle):
             raise c.WinError(c.get_last_error())
 
+    def read_at(self, offset, length):
+        """Read from our exclusive staging handle, including after publication."""
+        if not self.k.SetFilePointerEx(self.handle, offset, None, 0):
+            raise c.WinError(c.get_last_error())
+        buf, used = c.create_string_buffer(length), w.DWORD()
+        if not self.k.ReadFile(self.handle, buf, len(buf), c.byref(used), None):
+            raise c.WinError(c.get_last_error())
+        if used.value != length:
+            raise OSError("备份回读长度不符")
+        return buf.raw
+
+    def verify(self, expected):
+        if self.read_at(0, len(expected)) != expected:
+            raise OSError("备份回读核对失败")
+
     def publish(self, target):
         _rename(self.k, self.handle, target)
         self.committed = True
 
 
 @contextmanager
-def stage(folder):
+def stage(folder, *, readable=False):
     k = _api()
     with ExitStack() as stack:
         path = folder / (".od-" + uuid4().hex + ".tmp")
-        h = _handle(stack, k, path, 0x40000000 | _DELETE, 0, 1, 0x80)
+        access = 0xC0000000 if readable else 0x40000000
+        h = _handle(stack, k, path, access | _DELETE, 0, 1, 0x80)
         output = Staged(k, h)
         try:
             yield output
@@ -176,3 +194,57 @@ def stage(folder):
                     )  # FileDispositionInfo on our own handle only.
                 except OSError as exc:
                     raise OSError(f"临时文件清理失败，请核对 {path.name}") from exc
+
+
+@contextmanager
+def pinned_location(path):
+    """Pin every parent of a local file, including a new non-replacing output."""
+    k = _api()
+    path = local_path(path)
+    k.GetDriveTypeW.argtypes = [w.LPCWSTR]
+    if k.GetDriveTypeW(path.anchor) != 3:  # DRIVE_FIXED
+        raise ValueError("镜像修复只支持 Windows 本地固定磁盘上的普通文件")
+    with ExitStack() as stack:
+        key = _pin(stack, k, path.parent)
+        yield path, key
+
+
+@contextmanager
+def pinned_image(path):
+    """Hold every parent against rename while opening the image and its backup."""
+    with pinned_location(path) as (path, _):
+        k = _api()
+        if _attributes(k, path) & stat.FILE_ATTRIBUTE_DIRECTORY:
+            raise ValueError("仅支持普通镜像文件")
+        yield path
+
+
+@contextmanager
+def locked_file(path, mode):
+    """Unbuffered handle ownership passes to the CRT. Never truncate or follow a link."""
+    import msvcrt
+
+    k = _api()
+    access, share = {
+        "rb": (0x80000000, 1),   # GENERIC_READ, FILE_SHARE_READ
+        "r+b": (0xC0000000, 0),
+    }[mode]
+
+    def opener(name, flags):
+        h = k.CreateFileW(name, access, share, None, 3, _OPEN_REPARSE, None)
+        if h == w.HANDLE(-1).value:
+            raise c.WinError(c.get_last_error())
+        try:
+            return msvcrt.open_osfhandle(h, os.O_BINARY | (flags & os.O_RDWR))
+        except BaseException:
+            k.CloseHandle(h)
+            raise
+
+    with open(path, mode, buffering=0, opener=opener) as stream:
+        s = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or not s.st_ino
+            or s.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("仅支持无链接、身份可核验的普通文件")
+        yield stream

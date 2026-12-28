@@ -19,7 +19,7 @@ def test_window(monkeypatch, tmp_path):
     wx = pytest.importorskip("wx")
     from opendisk import gui
 
-    app = wx.App(False)
+    app = wx.GetApp() or wx.App(False)
     monkeypatch.setattr(gui.Frame, "reload", lambda self: None)
     frame = gui.Frame()
     try:

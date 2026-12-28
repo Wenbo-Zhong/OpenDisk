@@ -5,11 +5,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import os
-from pathlib import Path
 import re
 import struct
 
 from . import catalog, image, picture, picture_codec as codec, carve_bounds
+from .image import raw_source as source
 
 MAX_BYTES = 64 << 20
 DEFAULT_BYTES = 8 << 20
@@ -33,16 +33,6 @@ LIMITS = dict(
     markers=carve_bounds.MAX_MARKERS,
     **codec.LIMITS,
 )
-
-
-def source(path, sector=512):
-    """Open the CLI source without probing partition tables outside the requested range."""
-    raw = image.regular(path)
-    with raw.open("rb") as f:
-        identity = image.identity(f)
-    disk = image.Disk(raw.name, identity[2], "RAW", sector, path=raw, identity=identity)
-    disk.selected_path = Path(path).absolute()
-    return disk
 
 
 def _change(f):

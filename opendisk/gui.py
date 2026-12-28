@@ -3,7 +3,7 @@ from concurrent.futures import CancelledError
 from threading import Event
 import wx
 
-from . import backend, image, catalog, index_file, search
+from . import backend, image, catalog, index_file, search, compare
 from .search_dialog import SearchDialog
 from .jobs import Scheduler, resources
 from .preview import preview
@@ -485,6 +485,10 @@ class Frame(wx.Frame):
         self.notice = ""
         self.disk = None
         self.candidate = self.discovery_dialog = None
+        self.repair_dialog = None
+        self.undo_receipts = {}
+        self.batch_receipts = {}
+        self.compare_dialog = None
         self.wizard_dialog = None
         self.deep_dialog = None
         self.ticket = 0
@@ -502,7 +506,7 @@ class Frame(wx.Frame):
         ico = wx.Icon()
         ico.CopyFromBitmap(icon("disk", 32))
         self.SetIcon(ico)
-        self.SetTitle("OpenDisk 1.1.2   ·   磁盘管理与数据恢复")
+        self.SetTitle("OpenDisk 1.11.0.dev0   ·   磁盘管理与数据恢复")
         panel = wx.Panel(self)
         panel.SetBackgroundColour("#f0f0f0")
         root = wx.BoxSizer(wx.VERTICAL)
@@ -557,7 +561,33 @@ class Frame(wx.Frame):
             panel, style=wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE
         )
         self.title.SetMinSize((-1, 22))
-        root.Add(self.title, 0, wx.EXPAND | wx.LEFT, 7)
+        title_row = wx.BoxSizer(wx.HORIZONTAL)
+        title_row.Add(self.title, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 7)
+        self.init_btn = wx.Button(panel, label="初始化镜像为 GPT…")
+        self.init_btn.SetToolTip("仅限全零普通镜像。先选择逻辑扇区大小并核对待执行操作。")
+        self.init_btn.Bind(wx.EVT_BUTTON, lambda e: self.disk_action("init"))
+        title_row.Add(self.init_btn, 0, wx.RIGHT, 7)
+        self.edit_btn = wx.Button(panel, label="编辑 GPT 分区…")
+        self.edit_btn.SetToolTip("新建、删除分区并可选 FAT32 快速格式化。整批预览，保存更改后统一写入")
+        self.edit_btn.Bind(wx.EVT_BUTTON, lambda e: self.edit_gpt())
+        title_row.Add(self.edit_btn, 0, wx.RIGHT, 7)
+        self.repair_btn = wx.Button(panel, label="镜像 GPT 修复预检…")
+        self.repair_btn.SetToolTip(
+            "仅检查整份原始镜像。核对损坏侧、备份和写入范围后，才可确认修复。"
+        )
+        self.repair_btn.Bind(wx.EVT_BUTTON, lambda e: self.repair_gpt())
+        title_row.Add(self.repair_btn, 0, wx.RIGHT, 7)
+        self.snapshot_btn = wx.Button(panel, label="GPT 备份与还原…")
+        self.snapshot_btn.SetToolTip("备份健康 RAW 镜像的分区表，核对差异或确认还原")
+        self.snapshot_btn.Bind(wx.EVT_BUTTON, lambda e: self.gpt_snapshot())
+        title_row.Add(self.snapshot_btn, 0, wx.RIGHT, 7)
+        self.virtual_repair_btn = wx.Button(panel, label="选择 VHD/VHDX 预检 GPT…")
+        self.virtual_repair_btn.SetToolTip(
+            "需管理员权限。单独选择本机已附加、已脱机的虚拟磁盘文件，预检后可确认修复。"
+        )
+        self.virtual_repair_btn.Bind(wx.EVT_BUTTON, lambda e: self.repair_virtual_gpt())
+        title_row.Add(self.virtual_repair_btn, 0, wx.RIGHT, 7)
+        root.Add(title_row, 0, wx.EXPAND)
         split = wx.SplitterWindow(panel, style=wx.SP_LIVE_UPDATE | wx.SP_3D)
         self.sources = DeviceTree(split, self)
         self.tabs = wx.Notebook(split)
@@ -698,6 +728,8 @@ class Frame(wx.Frame):
             self.query,
             self.deleted,
         ]
+        self.compare_btn = nav_button("比较镜像…", self.compare_images)
+        self.compare_btn.SetToolTip("比较已打开镜像的字节范围、MBR 或标准 GPT 区域")
         self.stop_btn = nav_button("取消", self.cancel_search)
         self.stop_btn.Disable()
 
@@ -733,12 +765,24 @@ class Frame(wx.Frame):
             ),
             (
                 "磁盘(&D)",
-                [("刷新磁盘\tF5", self.refresh), ("SMART 健康信息", self.health)],
+                [
+                    ("刷新磁盘\tF5", self.refresh),
+                    ("初始化镜像为 GPT…", self.init_btn),
+                    ("SMART 健康信息", self.health),
+                ],
             ),
             (
                 "分区(&P)",
                 [
                     ("分区参数", lambda: self.tabs.SetSelection(0)),
+                    ("编辑 GPT 分区…", self.edit_btn),
+                    ("统一备份核验与批量撤销…", "batch"),
+                    ("写入中断诊断与恢复…", "recovery"),
+                    ("撤销已保存的 GPT 编辑…", "undo"),
+                    ("FAT32 快速格式化…", "format"),
+                    ("镜像 GPT 修复预检…", self.repair_btn),
+                    ("镜像 GPT 备份与还原…", self.snapshot_btn),
+                    ("选择 VHD/VHDX 预检并修复 GPT…", self.virtual_repair_btn),
                     ("查找丢失分区…", self.lost_btn),
                     ("TestDisk 分区检测", self.detect),
                 ],
@@ -748,6 +792,7 @@ class Frame(wx.Frame):
                 [
                     ("AI 接入 · MCP 配置…", self.mcp_config),
                     ("搜索扇区…\tCtrl+F", self.search_btn),
+                    ("比较镜像…", self.compare_btn),
                     ("文件特征深度扫描…\tCtrl+D", self.deep_btn),
                     ("PhotoRec 恢复文件…", self.photo),
                 ],
@@ -770,13 +815,17 @@ class Frame(wx.Frame):
                     (
                         "关于 OpenDisk",
                         lambda: wx.MessageBox(
-                            "OpenDisk 1.1.2\n"
+                            "OpenDisk 1.11.0.dev0\n"
                             "© 2026 Wenbo-Zhong 和 OpenDisk 贡献者\n"
                             "可按 GNU GPL 第 3 版（GPL-3.0-only）修改和再分发，无担保。\n"
                             "许可全文见 LICENSE，第三方组件保留各自许可。\n"
                             "https://github.com/Wenbo-Zhong/OpenDisk\n\n"
                             "内置 smartctl 7.5（GPL-2.0-or-later）。\n"
-                            "源只读，文件与扇区浏览支持原始镜像。",
+                            "实体盘只读。本机 RAW 镜像支持 GPT 初始化、编辑、快照和还原。\n"
+                            "支持核验统一备份。含 FAT32 格式化的批次需凭据和完整镜像核对通过才可撤销。\n"
+                            "分区编辑、初始化或格式化中断后，可用原备份和本机日志诊断，预览后确认恢复。\n"
+                            "原始镜像和已附加、已脱机的独立 VHD/VHDX\n"
+                            "可在本机确认后修复单侧 GPT。虚拟磁盘修复需要管理员权限。",
                             "关于 OpenDisk",
                             parent=self,
                         ),
@@ -787,7 +836,13 @@ class Frame(wx.Frame):
             menu = wx.Menu()
             for name, target in items:
                 item = menu.Append(wx.ID_ANY, name)
-                if isinstance(target, wx.Button):
+                if isinstance(target, str):
+                    self.Bind(
+                        wx.EVT_UPDATE_UI,
+                        lambda e, action=target: e.Enable(self.can_disk_action(action)), item,
+                    )
+                    self.Bind(wx.EVT_MENU, lambda e, action=target: self.disk_action(action), item)
+                elif isinstance(target, wx.Button):
                     self.Bind(
                         wx.EVT_UPDATE_UI,
                         lambda e, b=target: e.Enable(b.IsEnabled()),
@@ -882,6 +937,10 @@ class Frame(wx.Frame):
             dialog.ShowModal()
 
     def close(self, event):
+        if self.repair_dialog and event.CanVeto():
+            if self.repair_dialog.pending or getattr(self.repair_dialog, "has_draft", False):
+                event.Veto()
+                return
         self.closed = True
         self.sources.updating = True
         self.cancel_search()
@@ -963,7 +1022,7 @@ class Frame(wx.Frame):
             self.open_btn,
         )
 
-    def select(self, index, part=-1):
+    def select(self, index, part=-1, *, read_first=True):
         self.index = index
         d = self.disk = self.disks[index] if index >= 0 else None
         self.syncing = True
@@ -1023,7 +1082,7 @@ class Frame(wx.Frame):
         self.syncing = False
         self.graph.sync()
         self.focus_part(part)
-        if d and d.path and part < 0:
+        if read_first and d and d.path and part < 0:
             self.show_page(0)
 
     def row_selected(self, event):
@@ -1064,7 +1123,7 @@ class Frame(wx.Frame):
                 f"{gap.label}区域   ·   字节 {gap.start:,} – {gap.end - 1:,}   ·   {size(gap.length)}"
             )
         elif d and d.path:
-            self.SetStatusText(d.warning or "只读镜像   ·   " + str(d.path))
+            self.SetStatusText(d.warning or "只读浏览   ·   " + str(d.path))
         else:
             self.SetStatusText(
                 (d.warning if d else "") or self.notice.split("\n")[0] or "就绪"
@@ -1265,6 +1324,160 @@ class Frame(wx.Frame):
             self.tabs.ChangeSelection(2)
             self.show_page(offset // self.disk.sector)
 
+    def compare_images(self):
+        from .compare_dialog import CompareDialog
+
+        if self.compare_dialog or self.candidate or not compare.eligible(self.disk):
+            return
+        self.cancel_search()
+        with CompareDialog(self) as dialog:
+            self.compare_dialog = dialog
+            try:
+                if dialog.ShowModal() != wx.ID_OK or not dialog.jump:
+                    return
+                disk, offset = dialog.jump
+            finally:
+                dialog.cancel()
+                self.compare_dialog = None
+        if self.disk is not disk:
+            index = next((i for i, d in enumerate(self.disks) if d is disk), None)
+            if index is None:
+                self.SetStatusText("镜像已关闭，请重新打开并比较。")
+                return
+            self.select(index, read_first=False)
+        self.last_hit = None
+        self.tabs.ChangeSelection(2)
+        self.show_page(offset // disk.sector, hit=offset)
+
+    def can_edit_gpt(self):
+        d = self.disk
+        return bool(
+            compare.eligible(d) and not self.candidate and d.style == "GPT"
+            and d.gpt_health and d.gpt_health.get("mirror_agreement") is True
+        )
+
+    def edit_gpt(self, region=None):
+        from .gpt_edit_dialog import EditDialog
+
+        if self.repair_dialog or not self.can_edit_gpt():
+            return
+        self.cancel_search()
+        self.show_gpt_dialog(EditDialog(self, region))
+
+    def can_disk_action(self, action, region=None):
+        from . import gpt_edit, gpt_init
+
+        d = self.disk
+        if not compare.eligible(d) or self.candidate:
+            return False
+        if action == "recovery":
+            # An interrupted write can leave both GPT copies unusable.
+            return True
+        if action == "init":
+            return d.style == "RAW" and not d.parts and d.path.suffix.casefold() in gpt_init.SUFFIXES
+        if not self.can_edit_gpt():
+            return False
+        if action in ("undo", "batch"):
+            return True
+        if action != "format":
+            return False
+        types = (gpt_edit.TYPES["basic"], gpt_edit.TYPES["esp"])
+        if region is None:
+            return any(p.kind in types for p in d.parts)
+        i = region.index
+        if i is None or not 0 <= i < len(d.parts):
+            return False
+        p = d.parts[i]
+        return p.kind in types and (region.start, region.length) == (p.offset, p.size)
+
+    def disk_action(self, action, region=None):
+        from .disk_actions_dialog import DiskActionDialog
+
+        if self.repair_dialog or not self.can_disk_action(action, region):
+            return
+        self.cancel_search()
+        key = self.disk.identity[:2]
+        receipts = {"undo": self.undo_receipts, "batch": self.batch_receipts}
+        receipt = receipts.get(action, {}).get(key)
+        dialog = DiskActionDialog(self, action, region=region, receipt=receipt)
+        self.show_gpt_dialog(dialog)
+        if dialog.result:
+            self.undo_receipts.pop(key, None)
+            self.batch_receipts.pop(key, None)
+
+    def can_review_gpt(self):
+        d = self.disk
+        return bool(
+            d
+            and d.path
+            and d.path.suffix.casefold() not in (".vhd", ".vhdx")
+            and d.number is None
+            and d.gpt_health
+            and not isinstance(d, image.CandidateDisk)
+            and not self.candidate
+        )
+
+    def repair_gpt(self):
+        if self.repair_dialog or not self.can_review_gpt():
+            return
+        self.cancel_search()
+        self.review_gpt()
+
+    def repair_virtual_gpt(self):
+        if self.repair_dialog:
+            return
+        with wx.FileDialog(
+            self,
+            "选择本机已附加、已脱机的虚拟磁盘文件（需管理员权限）",
+            wildcard="虚拟磁盘 (*.vhd, *.vhdx)|*.vhd;*.vhdx",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST | wx.FD_NO_FOLLOW,
+        ) as picker:
+            if picker.ShowModal() != wx.ID_OK:
+                return
+            path = picker.GetPath()
+        if path:
+            self.review_gpt(vhd_path=path)
+
+    def review_gpt(self, *, vhd_path=None):
+        from .gpt_repair_dialog import GPTRepairDialog
+
+        self.show_gpt_dialog(GPTRepairDialog(self, vhd_path=vhd_path))
+
+    def gpt_snapshot(self):
+        from .gpt_snapshot_dialog import SnapshotDialog
+
+        if self.repair_dialog or self.candidate or not compare.eligible(self.disk):
+            return
+        self.cancel_search()
+        self.show_gpt_dialog(SnapshotDialog(self))
+
+    def show_gpt_dialog(self, window):
+        with window as dialog:
+            self.repair_dialog = dialog
+            try:
+                dialog.ShowModal()
+            finally:
+                self.repair_dialog = None
+
+    def refresh_repaired_image(self, original, updated):
+        # Remove every stale view, including duplicate opens of the same file.
+        self.disks = [
+            d
+            for d in self.disks
+            if d.path != original.path
+            and not (
+                d.identity
+                and original.identity
+                and d.identity[:2] == original.identity[:2]
+            )
+        ]
+        index = -1
+        if updated:
+            index = min(self.index, len(self.disks))
+            self.disks.insert(index, updated)
+        self.sources.rebuild()
+        self.select(index)
+
     def deep_scan(self, region=None):
         from .deep_dialog import DeepDialog
 
@@ -1357,7 +1570,7 @@ class Frame(wx.Frame):
                 )
                 return
             self.SetStatusText(
-                d.warning or f"只读镜像   ·   LBA {lba} / {(d.size - 1) // d.sector}"
+                d.warning or f"只读浏览   ·   LBA {lba} / {(d.size - 1) // d.sector}"
             )
 
         self.job(lambda: image.page(d, lba), display)
@@ -1445,6 +1658,16 @@ class Frame(wx.Frame):
 
     def update_index_actions(self):
         ready = self.directory_index is not None
+        self.repair_btn.Enable(self.can_review_gpt())
+        self.snapshot_btn.Enable(compare.eligible(self.disk) and not self.candidate)
+        blank = self.can_disk_action("init")
+        self.init_btn.Enable(blank)
+        if self.init_btn.IsShown() != blank:
+            self.init_btn.Show(blank)
+            self.edit_btn.Show(not blank)
+            self.init_btn.Parent.Layout()
+        self.edit_btn.Enable(self.can_edit_gpt())
+        self.compare_btn.Enable(compare.eligible(self.disk) and not self.candidate)
         self.browse.Enable(
             bool(self.disk and self.disk.path and (not self.gap or self.candidate))
         )

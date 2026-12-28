@@ -1,1 +1,1 @@
-"""OpenDisk read-only inspection."""
+"""OpenDisk disk inspection and confirmed local image repair."""

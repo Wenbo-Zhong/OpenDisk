@@ -4,7 +4,158 @@ import sys
 from dataclasses import asdict, fields
 from subprocess import TimeoutExpired
 
-from . import backend, image, search, wizard, deep
+from . import backend, image, search, wizard, deep, compare
+
+REPAIR_COMMANDS = ("repair-gpt", "repair-virtual-gpt")
+RECOVERY_COMMANDS = ("recover-batch", "recover-operation")
+
+
+def _image_progress(enabled):
+    last = -1
+
+    def update(done, total):
+        nonlocal last
+        percent = done * 100 // max(1, total)
+        if last != percent:
+            print(f"核对镜像 {percent}%  ({done}/{total} B)", file=sys.stderr)
+            last = percent
+
+    return update if enabled else None
+
+
+def _edit_gpt(args):
+    import signal
+    from . import export_target as target, gpt_edit
+
+    def unique(pairs):
+        row = dict(pairs)
+        if len(row) != len(pairs):
+            raise ValueError("操作含重复参数")
+        return row
+
+    if len(args.operation) > gpt_edit.MAX_OPERATIONS or any(
+        len(s) > 2048 for s in args.operation
+    ):
+        raise ValueError("每批最多 32 项，每项 JSON 最多 2048 字符")
+    try:
+        ops = [json.loads(s, object_pairs_hook=unique) for s in args.operation]
+    except (RecursionError, json.JSONDecodeError):
+        raise ValueError("每项操作须为单个 JSON 对象") from None
+    with target.pinned_image(args.path) as path, target.locked_file(path, "rb"):
+        disk = image.raw_source(path, args.sector)
+    if args.confirm is None:
+        plan = gpt_edit.begin(disk, local=True).plan(ops)
+        result = plan.report(args.skip, args.limit)
+        if plan.changed:
+            result.update(
+                confirmation=plan.confirmation(disk), backup_path=str(plan.backup_path(disk))
+            )
+        return result
+    if args.skip or args.limit != 50:
+        raise ValueError("分页参数只用于预览，请在保存时省略")
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        return gpt_edit.save(
+            disk, ops, args.confirm, progress=_image_progress(args.progress),
+            committing=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _local_action(args):
+    """All local image changes default to preview. Never infer a blank disk's sector size."""
+    import signal
+    from . import export_target as target
+
+    if args.command == "undo-gpt":
+        from . import gpt_undo as action
+        params = (args.snapshot, args.proof)
+    elif args.command == "undo-batch":
+        from . import gpt_batch_undo as action
+        if args.confirm is not None and not args.proof:
+            raise ValueError("撤销含格式化的批次需要保存时独立保留的 --proof 和预览返回的 --confirm")
+        params = (args.snapshot, args.proof)
+    elif args.command == "recover-batch":
+        from . import gpt_recovery as action
+        params = (args.snapshot,)
+    elif args.command == "recover-operation":
+        from . import single_recovery as action
+        params = (args.snapshot,)
+    elif args.command == "init-gpt":
+        from . import gpt_init as action
+        params = ()
+    else:
+        from . import fat_format as action
+        params = (args.slot, args.partition_guid, args.label)
+    with target.pinned_image(args.path) as path, target.locked_file(path, "rb"):
+        disk = image.raw_source(path, args.sector)
+    progress = _image_progress(args.progress)
+    if args.confirm is None:
+        return action.preflight(disk, *params, progress=progress)
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        return action.execute(
+            disk, *params, args.confirm, progress=progress,
+            committing=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _snapshot(args):
+    import signal
+    from . import export_target as target, gpt_snapshot
+
+    with target.pinned_image(args.path) as path, target.locked_file(path, "rb"):
+        disk = image.raw_source(path, args.sector)
+
+    def update(done, total):
+        nonlocal percent
+        value = done * 100 // total
+        if args.progress and value != percent:
+            percent = value
+            print(f"核对分区表外的内容 {percent}%  ({done}/{total} B)", file=sys.stderr)
+
+    percent = -1
+    if args.command == "backup-gpt":
+        return gpt_snapshot.backup(disk, args.save, progress=update)
+    if args.confirm is None:
+        return gpt_snapshot.preflight(
+            disk, args.snapshot, expected_sha256=args.sha256, progress=update
+        )
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        return gpt_snapshot.execute(
+            disk, args.snapshot, args.confirm, expected_sha256=args.sha256, progress=update,
+            committing=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _repair_gpt(args):
+    import signal
+
+    if args.command == "repair-virtual-gpt":
+        from . import virtual_gpt
+
+        if args.confirm is None:
+            return virtual_gpt.preflight(args.path)
+        execute, source = virtual_gpt.execute, args.path
+    else:
+        from . import gpt_repair
+
+        source = gpt_repair.inspect_local(args.path, args.sector)
+        if args.confirm is None:
+            return gpt_repair.preflight(source, local=True)
+        execute = gpt_repair.execute
+    # Do not let Ctrl+C interrupt writes, read-back or rollback.
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        return execute(source, args.confirm)
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _source(args):
@@ -157,11 +308,148 @@ def main():
     show.add_argument("path")
     show.add_argument("--sector", type=int, choices=(512, 4096))
     show.add_argument("--lba", type=int)
+    edit = cmd.add_parser(
+        "edit-gpt", allow_abbrev=False, help="预览 GPT 新建、删除和 FAT32 快速格式化队列，确认后保存",
+        description=(
+            "在本机普通 RAW 镜像上预览整批操作。省略操作可查看原始 GPT 槽号和可用空间。"
+            "快速格式化会导致原文件无法按原目录访问，不会擦除其余数据簇。"
+            "含格式化的批次保存前生成一份 .odbak 备份。请单独保管保存后返回的 undo_proof，"
+            "可用 undo-batch 检查是否仍能安全撤销。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "在可用空间新建 40 MiB 分区并预览快速格式化时，可依次给两项 --operation 传入以下 JSON\n"
+            '  {"action":"create","start":1048576,"length":41943040}\n'
+            '  {"action":"format","create_index":1,"label":"DATA"}'
+        ),
+    )
+    edit.add_argument("path", help="健康的标准 GPT 整盘 RAW 镜像")
+    edit.add_argument("--sector", type=int, choices=(512, 4096), default=512,
+                      help="逻辑扇区大小，默认 512 B")
+    edit.add_argument(
+        "--operation", action="append", default=[], metavar="JSON",
+        help=(
+            "每项一个 JSON 对象，最多 32 项。create 使用 start、length（字节），"
+            "delete 使用 slot 和 partition_guid。format 对已有分区使用 slot 和 partition_guid，"
+            "对本批新分区可使用 create_index（前面 create 在整批操作中的序号，从 1 开始）。"
+            "可选 label 最多 11 个 ASCII 字母、数字、内部空格、下划线或连字符，默认空卷标。"
+        ),
+    )
+    edit.add_argument("--skip", type=int, default=0, help="预览跳过的区域数")
+    edit.add_argument("--limit", type=int, default=50, help="每页预览区域数，最多 100")
+    edit.add_argument("--progress", action="store_true", help="保存时向标准错误输出核对进度")
+    edit.add_argument("--confirm", help="同一镜像与整批操作的预览 confirmation，显式保存更改")
+    undo = cmd.add_parser("undo-gpt", allow_abbrev=False, help="撤销一次已保存的 GPT 分区创建或删除")
+    batch = cmd.add_parser(
+        "undo-batch", allow_abbrev=False, help="核验 .odbak 统一备份，预览或撤销含 FAT32 格式化的批次",
+        description=(
+            "核验原镜像上的 .odbak 统一备份，列出待恢复的分区及覆盖范围。"
+            "新版备份将核对整份镜像，发现后续写入会阻止撤销。旧版备份或缺少独立凭据时仅可预览。"
+            "请先保留完整副本，使用 --proof 核对预览后再添加 --confirm 以撤销整批。"
+        ),
+    )
+    recovery = cmd.add_parser(
+        "recover-batch", allow_abbrev=False, help="诊断 GPT 与 FAT32 批量写入中断，预览恢复范围",
+        description=(
+            "使用同一份原始 RAW 镜像、保存前的 .odbak 统一备份和本机中断日志，"
+            "核对 GPT 与各卷写入状态。仅 status=ready 时可用 --confirm 另行确认，"
+            "将整批恢复到最初保存前的状态。请先保留完整副本。"
+            "非 512 B 扇区的镜像请指定 --sector 4096。"
+        ),
+    )
+    operation = cmd.add_parser(
+        "recover-operation", allow_abbrev=False,
+        help="诊断纯 GPT 编辑、空盘初始化或独立 FAT32 格式化中断，预览恢复范围",
+        description=(
+            "使用同一份普通 RAW 镜像、操作前备份和本机日志核对中断状态。"
+            "先保留完整副本。默认只诊断，核对待恢复区域后，仅 status=ready 可另行用 "
+            "--confirm 确认恢复至该操作前。初始化恢复会还原全零镜像。"
+            "4096 B 扇区请指定 --sector 4096。统一备份 .odbak 请用 recover-batch。"
+        ),
+    )
+    init = cmd.add_parser("init-gpt", allow_abbrev=False, help="仅对全零的普通 RAW 镜像初始化空 GPT")
+    fmt = cmd.add_parser("format-fat32", allow_abbrev=False, help="快速格式化指定 GPT 分区，会导致原文件无法访问")
+    for action in (undo, batch, recovery, operation, init, fmt):
+        action.add_argument("path", help="本机普通 RAW 整盘镜像")
+        action.add_argument("--sector", type=int, choices=(512, 4096), default=512,
+                            required=action is init, help="逻辑扇区字节数，初始化时必填，其他默认 512")
+        action.add_argument("--progress", action="store_true", help="向标准错误输出核对进度")
+        action.add_argument("--confirm", help="默认只预览。提供相同参数的预览 confirmation 后写入")
+    undo.add_argument("snapshot", help="编辑时生成的 .gpt-edit-*.odgpt 保存前快照")
+    undo.add_argument("--proof", required=True, help="成功保存编辑时独立保留的 undo_proof")
+    for action in (batch, recovery):
+        action.add_argument("snapshot", help="同一镜像在 edit-gpt 保存前生成的 .batch-*.odbak 统一备份")
+    operation.add_argument(
+        "snapshot", help="请保留原文件名。选择 .gpt-edit-*.odgpt、.gpt-init-*.bak 或 .fat32-*.bak 操作前备份",
+    )
+    batch.add_argument("--proof", default="", help="成功保存批次时独立保留的 64 位十六进制 undo_proof")
+    fmt.add_argument("--slot", type=int, required=True, help="edit-gpt 中的原始 GPT 槽号，从 1 开始")
+    fmt.add_argument("--partition-guid", required=True, help="所选分区的唯一 GUID")
+    fmt.add_argument("--label", default="", help="可选 FAT32 卷标，最多 11 个字符")
+    snap = cmd.add_parser(
+        "backup-gpt", allow_abbrev=False, help="核对健康双表，可新建 .odgpt 快照"
+    )
+    restore = cmd.add_parser(
+        "restore-gpt", allow_abbrev=False, help="核对原镜像与 GPT 快照，本机确认后还原"
+    )
+    for action in (snap, restore):
+        action.add_argument("path", help="本机普通 RAW 整盘镜像")
+        action.add_argument("--sector", type=int, choices=(512, 4096), default=512,
+                            help="逻辑扇区大小，默认 512 B。不根据损坏的表头推断")
+        action.add_argument("--progress", action="store_true", help="将内容核对进度写至 stderr")
+    snap.add_argument("--save", help="新建指定 .odgpt 文件，不覆盖。省略时只检查双表")
+    restore.add_argument("snapshot", help="同一镜像的可信 .odgpt 快照")
+    restore.add_argument("--sha256", help="备份时另行保存的快照摘要，无完整副本时必须提供")
+    restore.add_argument("--confirm", help="确认上次只读预检的 confirmation，备份当前状态后写回")
+    repair = cmd.add_parser(
+        "repair-gpt",
+        allow_abbrev=False,
+        help="预检普通镜像的 GPT 单侧修复，确认后备份并写回",
+        description=(
+            "默认只读。仅在 GPT 主表、备份表恰有一侧可用时考虑修复。"
+            "请核对镜像、修复方向和字节范围，再使用同一组参数及确认码执行。"
+        ),
+    )
+    repair.add_argument("path", help="整盘 RAW 镜像文件，VHD/VHDX 请使用 repair-virtual-gpt")
+    repair.add_argument(
+        "--sector", type=int, choices=(512, 4096), help="逻辑扇区大小 (B)，默认自动识别"
+    )
+    virtual = cmd.add_parser(
+        "repair-virtual-gpt",
+        allow_abbrev=False,
+        help="预检已附加且脱机的本地 VHD/VHDX 虚拟盘，确认后备份并写回 GPT",
+        description=(
+            "默认只读。需管理员权限，不会自动提权、附加虚拟盘或更改联机状态。"
+            "请核对虚拟盘文件、设备号、修复方向和字节范围，再用同一路径及确认码执行。"
+        ),
+    )
+    virtual.add_argument("path", help="已附加且脱机的本地 VHD/VHDX 文件，不接受设备号或设备路径")
+    for action in (repair, virtual):
+        action.add_argument(
+            "--confirm",
+            metavar="TOKEN",
+            help="使用上次预检的 confirmation，在原文件旁新建备份并写回 GPT",
+        )
     find = cmd.add_parser("search", help="在普通镜像中查找十六进制字节序列")
     find.add_argument("path")
     find.add_argument("hex")
     find.add_argument("--start", type=int, default=0, help="起始字节偏移")
     find.add_argument("--sector", type=int, choices=(512, 4096))
+    diff = cmd.add_parser(
+        "compare", allow_abbrev=False, help="只读比较两份 RAW 镜像的指定字节范围",
+        description="选择预设范围，或同时给出 --start 和 --length。只统计相同相对位置的字节差异。",
+    )
+    diff.add_argument("left", help="左侧普通镜像")
+    diff.add_argument("right", help="右侧普通镜像")
+    diff.add_argument("--sector", type=int, choices=(512, 4096), default=512,
+                      help="两侧逻辑扇区大小，默认 512 B。为限制读取范围，不自动探测")
+    diff.add_argument("--region", choices=("custom", "mbr", "primary", "backup"), default="custom",
+                      help="自定义、首 512 B、标准 GPT 主表或备份表固定范围")
+    diff.add_argument("--start", type=int, help="左侧起点，字节")
+    diff.add_argument("--right-start", type=int, help="右侧起点，字节。省略时同左侧")
+    diff.add_argument("--length", type=int, help=f"每侧比较长度，1 至 {compare.MAX_BYTES} 字节")
+    diff.add_argument("--skip", type=int, default=0, help="跳过的差异段数")
+    diff.add_argument("--limit", type=int, default=50, help=f"每页差异段数，最多 {compare.PAGE}")
     files = cmd.add_parser(
         "files", help="只读列出 NTFS / exFAT / FAT16 / FAT32 目录记录"
     )
@@ -424,6 +712,20 @@ def main():
             return
         result = asdict(disk)
         result.pop("identity", None)
+    elif args.command == "edit-gpt":
+        result = _edit_gpt(args)
+    elif args.command in ("undo-gpt", "undo-batch", *RECOVERY_COMMANDS, "init-gpt", "format-fat32"):
+        result = _local_action(args)
+    elif args.command in ("backup-gpt", "restore-gpt"):
+        result = _snapshot(args)
+    elif args.command in REPAIR_COMMANDS:
+        result = _repair_gpt(args)
+    elif args.command == "compare":
+        result = compare.compare_images(
+            image.raw_source(args.left, args.sector), image.raw_source(args.right, args.sector),
+            region=args.region, start=args.start, length=args.length,
+            right_start=args.right_start, skip=args.skip, limit=args.limit,
+        )
     elif args.command == "search":
         disk = image.inspect(args.path, args.sector)
         offset = image.search(disk, bytes.fromhex(args.hex), args.start)
@@ -590,6 +892,8 @@ def main():
     except UnicodeEncodeError:
         print(json.dumps(result, ensure_ascii=True, indent=2, default=str))
 
+    if args.command in (*REPAIR_COMMANDS, "restore-gpt", *RECOVERY_COMMANDS) and result["status"] == "blocked":
+        sys.exit(1)
     if args.command == "deep-scan":
         if result["cancelled"] or result.get("export", {}).get("cancelled"):
             sys.exit(130)
